@@ -50,10 +50,11 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
 # ------------------------------------------------------------------ config --
 $script:ToolId = 'pass-cli-ssh-agent-setup'
-$script:ToolVersion = '1.1.0'
+$script:ToolVersion = '1.1.1'
 $script:BaseUrl = if ($env:PPSA_BASE_URL) { $env:PPSA_BASE_URL } else { 'https://raw.githubusercontent.com/kev95p/pass-cli-ssh-agent-setup/main' }
 # Ejecutado desde un archivo (.ps1) o como scriptblock descargado con irm.
 $script:FromFile = ($MyInvocation.MyCommand.CommandType -eq 'ExternalScript')
@@ -77,9 +78,16 @@ $script:NFail = 0
 $script:NWarn = 0
 
 # ------------------------------------------------------------------ salida --
-function Write-Ok([string]$Msg) { Write-Host '  [OK]   ' -ForegroundColor Green -NoNewline; Write-Host $Msg }
-function Write-Warn([string]$Msg) { $script:NWarn++; Write-Host '  [WARN] ' -ForegroundColor Yellow -NoNewline; Write-Host $Msg }
-function Write-Fail([string]$Msg) { $script:NFail++; Write-Host '  [FAIL] ' -ForegroundColor Red -NoNewline; Write-Host $Msg }
+# En consola se colorea la etiqueta; si la salida se redirige (SSH, archivo) va en una sola linea.
+$script:ColorOut = $false
+try { $script:ColorOut = ($Host.Name -eq 'ConsoleHost' -and -not [Console]::IsOutputRedirected) } catch { $script:ColorOut = $false }
+function Write-Tag([string]$Tag, [string]$Color, [string]$Msg) {
+    if ($script:ColorOut) { Write-Host "  $Tag" -ForegroundColor $Color -NoNewline; Write-Host " $Msg" }
+    else { Write-Host "  $Tag $Msg" }
+}
+function Write-Ok([string]$Msg) { Write-Tag '[OK]  ' Green $Msg }
+function Write-Warn([string]$Msg) { $script:NWarn++; Write-Tag '[WARN]' Yellow $Msg }
+function Write-Fail([string]$Msg) { $script:NFail++; Write-Tag '[FAIL]' Red $Msg }
 function Write-Hint([string]$Msg) { Write-Host "         -> $Msg" -ForegroundColor DarkGray }
 function Write-Title([string]$Msg) { Write-Host ''; Write-Host $Msg -ForegroundColor Cyan }
 function Stop-WithError([string]$Msg, [string]$Hint) {
@@ -134,7 +142,25 @@ function Find-PassCli {
     return $null
 }
 function Get-PassCliVersion([string]$Exe) { $r = Invoke-Native $Exe '--version' 10; if ($r.ExitCode -eq 0) { return ($r.Output -split "`n")[0].Trim() } return 'version desconocida' }
-function Test-PassSession([string]$Exe) { return ((Invoke-Native $Exe 'info' 20).ExitCode -eq 0) }
+# ok | none | keyring (la sesion existe pero este proceso no puede leer el
+# Administrador de credenciales: p. ej. una sesion SSH con clave, error 1312).
+function Get-PassSessionState([string]$Exe) {
+    $r = Invoke-Native $Exe 'info' 20
+    if ($r.ExitCode -eq 0) { return 'ok' }
+    if ($r.Output -match 'NoStorageAccess|keyring|PlatformError\(1312\)') { return 'keyring' }
+    return 'none'
+}
+function Test-PassSession([string]$Exe) { return ((Get-PassSessionState $Exe) -eq 'ok') }
+function Write-SessionCheck([string]$State) {
+    switch ($State) {
+        'ok' { Write-Ok 'Sesion activa (pass-cli info)' }
+        'keyring' {
+            Write-Warn 'pass-cli no puede leer el Administrador de credenciales desde esta sesion (p. ej. SSH); no se puede confirmar la sesion de Proton'
+            Write-Hint 'Ejecuta el diagnostico en una terminal de tu escritorio de Windows'
+        }
+        default { Write-Fail 'No hay sesion activa de Proton Pass CLI'; Write-Hint 'Inicia sesion: pass-cli login' }
+    }
+}
 function Get-VaultNames([string]$Exe) {
     $r = Invoke-Native $Exe 'vault list --output json' 30
     if ($r.ExitCode -ne 0) { return $null }
@@ -144,7 +170,18 @@ function Get-VaultNames([string]$Exe) {
 function Get-DaemonStatus([string]$Exe) {
     $r = Invoke-Native $Exe 'ssh-agent daemon status' 10
     if ($r.Output -match '(?im)^\s*Status:\s*(.+)$') { return $Matches[1].Trim() }
-    return 'desconocido'
+    # Sin acceso al keyring pass-cli no responde: se usa el archivo PID del daemon.
+    $pidFile = Join-Path $env:USERPROFILE '.ssh\proton-pass-agent.pid'
+    if (Test-Path -LiteralPath $pidFile) {
+        # pass-cli 2.8 guarda JSON ({"pid": N, "socket_path": ...}); se acepta tambien un numero suelto.
+        $raw = [string](Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)
+        $daemonPid = $null
+        try { $daemonPid = ($raw | ConvertFrom-Json).pid -as [int] } catch { $daemonPid = $null }
+        if (-not $daemonPid) { $daemonPid = $raw.Trim() -as [int] }
+        if ($daemonPid -and (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue)) { return "running (pid $daemonPid, segun el archivo PID)" }
+        return 'stopped (archivo PID obsoleto)'
+    }
+    return 'stopped'
 }
 
 # ---------------------------------------------------------------- ssh-add --
@@ -184,8 +221,8 @@ function Get-TaskAgentInfo($Task) {
     if (-not $Task) { return $info }
     $action = @($Task.Actions) | Select-Object -First 1
     if ($action) {
-        $info.Execute = [Environment]::ExpandEnvironmentVariables(($action.Execute -replace '^"|"$', ''))
-        $info.Arguments = [string]$action.Arguments
+        if ($action.PSObject.Properties['Execute']) { $info.Execute = [Environment]::ExpandEnvironmentVariables(([string]$action.Execute -replace '^"|"$', '')) }
+        if ($action.PSObject.Properties['Arguments']) { $info.Arguments = [string]$action.Arguments }
     }
     if ($info.Arguments -match '--vault-name\s+(?:"([^"]*)"|(\S+))') { $info.Vault = if ($Matches.ContainsKey(1)) { $Matches[1] } else { $Matches[2] } }
     if ($info.Arguments -match 'ssh-agent\s+daemon\s+start') { $info.Mode = 'daemon start' } elseif ($info.Arguments -match 'ssh-agent\s+start') { $info.Mode = 'start' }
@@ -197,7 +234,11 @@ function Get-TaskAgentInfo($Task) {
 function Get-OtherAgentTasks {
     @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
             -not ($_.TaskName -eq $script:TaskName -and $_.TaskPath -eq $script:TaskPath) -and
-            @($_.Actions | Where-Object { ([string]$_.Execute) -match 'pass-cli' -and ([string]$_.Arguments) -match 'ssh-agent' }).Count -gt 0
+            @($_.Actions | Where-Object {
+                    # Las acciones COM (MSFT_TaskComHandlerAction) no tienen Execute/Arguments.
+                    $_.PSObject.Properties['Execute'] -and ([string]$_.Execute) -match 'pass-cli' -and
+                    $_.PSObject.Properties['Arguments'] -and ([string]$_.Arguments) -match 'ssh-agent'
+                }).Count -gt 0
         })
 }
 function Format-Arg([string]$Value) { '"' + $Value + '"' }
@@ -294,7 +335,9 @@ function Invoke-Install {
     $exe = Find-PassCli
     if (-not $exe) { Stop-WithError 'No se encontro pass-cli.exe.' 'Instala Proton Pass CLI: Invoke-WebRequest -Uri https://proton.me/download/pass-cli/install.ps1 -OutFile install.ps1; .\install.ps1   (o usa -PassCliPath)' }
     Write-Ok "pass-cli: $exe ($(Get-PassCliVersion $exe))"
-    if (-not (Test-PassSession $exe)) { Stop-WithError 'No hay una sesion activa de Proton Pass CLI.' 'Inicia sesion con: pass-cli login   y vuelve a ejecutar install.' }
+    $sessionState = Get-PassSessionState $exe
+    if ($sessionState -eq 'keyring') { Stop-WithError 'pass-cli no puede leer el Administrador de credenciales desde esta sesion (p. ej. SSH).' 'Ejecuta install en una terminal de tu escritorio de Windows.' }
+    if ($sessionState -ne 'ok') { Stop-WithError 'No hay una sesion activa de Proton Pass CLI.' 'Inicia sesion con: pass-cli login   y vuelve a ejecutar install.' }
     Write-Ok 'Sesion de Proton Pass activa'
     $vaults = Get-VaultNames $exe
     if ($null -eq $vaults) { Stop-WithError 'No se pudo obtener la lista de bovedas (pass-cli vault list).' 'Comprueba la red y la sesion con: pass-cli info' }
@@ -476,8 +519,9 @@ function Invoke-Checks([string]$Mode, [string]$WantVault) {
     $session = $false
     if ($exe) {
         Write-Ok "pass-cli encontrado: $exe ($(Get-PassCliVersion $exe))"
-        $session = Test-PassSession $exe
-        if ($session) { Write-Ok 'Sesion activa (pass-cli info)' } else { Write-Fail 'No hay sesion activa de Proton Pass CLI'; Write-Hint 'Inicia sesion: pass-cli login' }
+        $sessionState = Get-PassSessionState $exe
+        $session = ($sessionState -eq 'ok')
+        Write-SessionCheck $sessionState
     } else {
         Write-Fail 'pass-cli.exe no esta instalado o no esta en el PATH'
         Write-Hint 'Instala: Invoke-WebRequest -Uri https://proton.me/download/pass-cli/install.ps1 -OutFile install.ps1; .\install.ps1'

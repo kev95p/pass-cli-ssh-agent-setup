@@ -17,7 +17,7 @@
 set -u
 
 TOOL_ID="pass-cli-ssh-agent-setup"
-TOOL_VERSION="1.1.0"
+TOOL_VERSION="1.1.1"
 BASE_URL="${PPSA_BASE_URL:-https://raw.githubusercontent.com/kev95p/pass-cli-ssh-agent-setup/main}"
 
 # Ejecutado desde un archivo o con `curl ... | bash` (sin archivo propio).
@@ -113,7 +113,16 @@ load_pass_cli() {
   PC_VERSION=$("$PC" --version 2>/dev/null | head -n 1)
   return 0
 }
-has_session() { [ -n "$PC" ] && with_timeout 20 "$PC" info >/dev/null 2>&1; }
+# 0 = sesion activa, 1 = sin sesion, 2 = el llavero no es accesible desde este
+# proceso (p. ej. una sesion SSH con el llavero bloqueado): no se puede confirmar.
+session_state() {
+  local out
+  [ -n "$PC" ] || return 1
+  out=$(with_timeout 20 "$PC" info 2>&1) && return 0
+  printf '%s' "$out" | grep -qiE 'keychain|keyring|NoStorageAccess|interaction is not allowed' && return 2
+  return 1
+}
+has_session() { session_state; }
 
 # Imprime los nombres de las bovedas, uno por linea (usa plutil, que lee JSON).
 list_vaults() {
@@ -420,7 +429,12 @@ cmd_install() {
   # 1. Comprobaciones previas (sin cambios todavia).
   load_pass_cli || die "No se encontro pass-cli." "Instala Proton Pass CLI: brew install protonpass/tap/pass-cli  (o: curl -fsSL https://proton.me/download/pass-cli/install.sh | bash)"
   ok "pass-cli: $PC ($PC_VERSION)"
-  has_session || die "No hay una sesion activa de Proton Pass CLI." "Inicia sesion con: pass-cli login   y vuelve a ejecutar install."
+  session_state
+  case $? in
+    0) ;;
+    2) die "pass-cli no puede acceder al llavero desde esta sesion (p. ej. SSH)." "Ejecuta install en Terminal dentro de tu sesion de macOS." ;;
+    *) die "No hay una sesion activa de Proton Pass CLI." "Inicia sesion con: pass-cli login   y vuelve a ejecutar install." ;;
+  esac
   ok "Sesion de Proton Pass activa"
   if ! list_vaults >/dev/null; then die "No se pudo obtener la lista de bovedas (pass-cli vault list)." "Comprueba la red y la sesion con: pass-cli info"; fi
   if ! vault_exists "$vault"; then
@@ -644,8 +658,13 @@ run_checks() {
   title "1. Proton Pass CLI"
   if load_pass_cli; then
     ok "pass-cli encontrado: $PC (${PC_VERSION:-version desconocida})"
-    if has_session; then ok "Sesion activa (pass-cli info)"
-    else fail "No hay sesion activa de Proton Pass CLI"; hint "Inicia sesion: pass-cli login"; fi
+    session_state
+    case $? in
+      0) ok "Sesion activa (pass-cli info)" ;;
+      2) warn "pass-cli no puede acceder al llavero desde esta sesion (p. ej. SSH); no se puede confirmar la sesion"
+         hint "Ejecuta el diagnostico en Terminal dentro de tu sesion de macOS" ;;
+      *) fail "No hay sesion activa de Proton Pass CLI"; hint "Inicia sesion: pass-cli login" ;;
+    esac
   else
     fail "pass-cli no esta instalado o no esta en el PATH"
     hint "Instala: brew install protonpass/tap/pass-cli  o  curl -fsSL https://proton.me/download/pass-cli/install.sh | bash"
